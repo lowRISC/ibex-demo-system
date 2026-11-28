@@ -65,6 +65,19 @@ filesets:
       - rtl/fpga/top_artys7.sv
     file_type: systemVerilogSource
 
+  files_xilinx_smartartix:
+    depend:
+      - lowrisc:ibex:rv_timer
+      - lowrisc:ibex:fpga_xilinx_shared
+    files:
+      - rtl/fpga/top_smartartix.sv
+    file_type: systemVerilogSource
+
+  files_constraints_smartartix:
+    files:
+      - data/pins_smartartix.xdc
+    file_type: xdc
+
   files_sonata:
     depend:
       - lowrisc:ibex:rv_timer
@@ -255,6 +268,19 @@ targets:
     tools:
       vivado:
         part: "xc7s50csga324-1"
+    parameters:
+      - SRAMInitFile
+      - PRIM_DEFAULT_IMPL=prim_pkg::ImplXilinx
+  synth_smartartix:
+    <<: *default_target
+    default_tool: vivado
+    filesets_append:
+      - files_xilinx_smartartix
+      - files_constraints_smartartix
+    toplevel: top_smartartix
+    tools:
+      vivado:
+        part: "xc7a50tfgg484-2"
     parameters:
       - SRAMInitFile
       - PRIM_DEFAULT_IMPL=prim_pkg::ImplXilinx
