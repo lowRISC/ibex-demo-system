@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Ibex on Smart Artix 完整说明与学习指南</title>
+<style>
+  body{font-family:"Microsoft YaHei","PingFang SC",Arial,sans-serif;max-width:980px;margin:30px auto;padding:0 20px;line-height:1.7;color:#222}
+  h1{border-bottom:3px solid #0b5ed7;padding-bottom:8px}
+  h2{margin-top:2.2em;border-bottom:1px solid #ccc;padding-bottom:4px;color:#0b5ed7}
+  h3{margin-top:1.6em}
+  pre{background:#f4f6f8;border:1px solid #dde;border-radius:6px;padding:12px;overflow-x:auto;font-size:13px;line-height:1.45}
+  code{background:#f0f2f5;padding:1px 5px;border-radius:3px;font-size:92%}
+  pre code{background:none;padding:0}
+  table{border-collapse:collapse;width:100%;margin:12px 0}
+  th,td{border:1px solid #ccc;padding:6px 10px;text-align:left;vertical-align:top}
+  th{background:#eef3fb}
+  .note{background:#fff8e1;border-left:4px solid #f0ad00;padding:8px 14px;margin:14px 0}
+  .ok{background:#e8f5e9;border-left:4px solid #2e7d32;padding:8px 14px;margin:14px 0}
+  nav{background:#f4f6f8;border:1px solid #dde;border-radius:6px;padding:8px 20px}
+  nav li{margin:2px 0}
+</style>
+</head>
+<body>
+
+<h1>Ibex on Smart Artix（XC7A50T-2FGG484I）完整说明与学习指南</h1>
+<p>本文记录：Ibex 简介、C 程序如何加载、移植改了什么、Vivado 工程如何生成、Windows 如何构建、如何烧录、<b>如何在 Windows 上修改 C 程序</b>，以及循序渐进的学习路线。</p>
+
+<nav>
+<ol>
+<li><a href="#s1">Ibex 与 ibex-demo-system 简介</a></li>
+<li><a href="#s2">C 程序如何加载</a></li>
+<li><a href="#s3">针对 Smart Artix 的移植</a></li>
+<li><a href="#s4">Vivado 工程如何生成（FuseSoC）</a></li>
+<li><a href="#s5">在 Windows 上构建</a></li>
+<li><a href="#s6">烧录</a></li>
+<li><a href="#s7">在 Windows 上修改 C 程序</a></li>
+<li><a href="#s8">循序渐进学习指南</a></li>
+<li><a href="#s9">常见问题速查</a></li>
+<li><a href="#s10">目录速查</a></li>
+</ol>
+</nav>
+
+<h2 id="s1">1. Ibex 与 ibex-demo-system 简介</h2>
+<p><b>Ibex</b> 是 lowRISC 开源的小型 32 位 RISC-V 处理器核（前身 zero-riscy，源自 PULP 项目）。</p>
+<table>
+<tr><th>项目</th><th>说明</th></tr>
+<tr><td>指令集</td><td>RV32IMC（可选 B 扩展、PMP 等）</td></tr>
+<tr><td>流水线</td><td>2 级（取指、译码/执行），可选 3 级</td></tr>
+<tr><td>特点</td><td>面积小、代码清晰、验证完善，适合学习</td></tr>
+<tr><td>许可证</td><td>Apache-2.0</td></tr>
+</table>
+<p><b>ibex-demo-system</b> 是围绕 Ibex 搭建的最小 SoC，用于 FPGA 演示：</p>
+<table>
+<tr><th>模块</th><th>基地址</th><th>大小</th></tr>
+<tr><td>RAM（程序+数据）</td><td>0x0010_0000</td><td>128 KiB</td></tr>
+<tr><td>GPIO</td><td>0x8000_0000</td><td>4 KiB</td></tr>
+<tr><td>UART</td><td>0x8000_1000</td><td>4 KiB</td></tr>
+<tr><td>Timer</td><td>0x8000_2000</td><td>4 KiB</td></tr>
+<tr><td>PWM</td><td>0x8000_3000</td><td>4 KiB</td></tr>
+<tr><td>SPI</td><td>0x8000_4000</td><td>1 KiB</td></tr>
+<tr><td>Debug Module</td><td>0x1A11_0000</td><td>64 KiB</td></tr>
+</table>
+<ul>
+<li><b>内存映射 I/O</b>：CPU 读写某个地址，就是在读写某个外设寄存器。</li>
+<li><b>调试模块</b>（pulp riscv-dbg）：通过 JTAG 让 OpenOCD/GDB 控制 CPU。在 Xilinx 7 系列上使用 <code>BSCANE2</code> 原语复用芯片内置 JTAG，不需要额外引脚。</li>
+<li>软件在 <code>sw/c</code>；链接脚本 <code>sw/common/link.ld</code>：RAM 起始 <code>0x00100000</code>，124 KiB 代码 + 4 KiB 栈。</li>
+</ul>
+
+<h2 id="s2">2. C 程序如何加载（核心概念）</h2>
+<div class="ok"><b>程序被嵌入到比特流里</b>，没有单独的“固件下载”步骤。</div>
+<pre><code>main.c
+  │  riscv gcc 编译链接（link.ld、crt0.S）
+  ▼
+smartartix_hello.elf
+  │  objcopy -O binary
+  ▼
+smartartix_hello.bin
+  │  bin2vmem.py（等价于 srec_cat -byte-swap 4 -vmem）
+  ▼
+smartartix_hello.vmem        ← 每行一个 32 位十六进制字
+  │  Verilog 参数 SRAMInitFile 指向它
+  ▼
+Vivado 综合：用该文件初始化 Block RAM
+  ▼
+top_smartartix.bit           ← 比特流 = CPU + 外设 + RAM 初始内容（程序）
+  ▼
+FPGA 配置完成 → RAM 里已有代码 → Ibex 复位后从 0x00100000 取指执行</code></pre>
+<ol>
+<li><code>SRAMInitFile</code> 在 FuseSoC 命令行传入，并被写入生成的 Vivado Tcl：<code>set_property generic {SRAMInitFile=...}</code>。</li>
+<li>该相对路径是相对于综合运行目录（<code>...runs/synth_1</code>）解析的，因此解析到 <code>windows_pkg/ibex-demo-system/sw/c/build/demo/smartartix_hello/smartartix_hello.vmem</code>。</li>
+<li><b>改程序 = 改 RAM 初始值 = 必须重新综合并生成新比特流</b>（约 10–20 分钟）。</li>
+<li>更快的方法（<code>updatemem</code> 直接替换比特流中的 RAM 内容、OpenOCD+GDB 经 JTAG 加载）尚未搭建/实测，见阶段 4 和阶段 7。</li>
+<li>复位入口：<code>_entry_point = _vectors_start + 0x80</code>，<code>crt0.S</code> 初始化栈和中断向量后进入 <code>main</code>。</li>
+</ol>
+
+<h2 id="s3">3. 针对 Smart Artix 做了哪些移植</h2>
+<p>只改“板级相关”部分，CPU 与外设 RTL 不变。</p>
+<table>
+<tr><th>文件</th><th>作用</th></tr>
+<tr><td><code>rtl/fpga/top_smartartix.sv</code>（新增）</td><td>板级顶层：端口、实例化 <code>ibex_demo_system</code>、时钟/复位</td></tr>
+<tr><td><code>data/pins_smartartix.xdc</code>（新增）</td><td>引脚、电平、时钟、QSPI Flash 配置约束</td></tr>
+<tr><td><code>ibex_demo_system.core</code>（修改）</td><td>新增 fileset 与 <code>synth_smartartix</code> target（器件 <code>xc7a50tfgg484-2</code>）</td></tr>
+<tr><td><code>pulp_riscv_dbg.core</code>（修改）</td><td>给新 target 加入 <code>dmi_bscane_tap.sv</code>（JTAG TAP）</td></tr>
+<tr><td><code>vendor/.../prim_xilinx_clock_gating.sv</code>（修改）</td><td>删除 <code>BUFGCE</code> 的 <code>SIM_DEVICE</code> 参数（Vivado 2018.3 不支持）</td></tr>
+<tr><td><code>util/smartartix-openocd-cfg.tcl</code>（新增）</td><td>OpenOCD 配置（未实测）</td></tr>
+<tr><td><code>util/bin2vmem.py</code>（新增）</td><td>没有 <code>srec_cat</code> 时生成 <code>.vmem</code></td></tr>
+<tr><td><code>sw/c/demo/smartartix_hello/</code>（新增）</td><td>板级验证程序：LED 交替闪烁 + UART 打印</td></tr>
+</table>
+
+<h3>3.1 顶层 top_smartartix.sv</h3>
+<ul>
+<li>50 MHz 输入时钟（Y18）经 <code>PLLE2_ADV</code>（<code>clkgen_smartartix</code>）：VCO = 50×24 = 1200 MHz，输出 50 MHz，并输出 <code>locked</code>。</li>
+<li>复位：<code>rst_sys_n = locked &amp; IO_RST_N</code>（KEY3，低有效）。</li>
+<li>参数：<code>GpiWidth=8</code>、<code>GpoWidth=8</code>、<code>PwmWidth=12</code>（PWM 暂不引出）。</li>
+<li>GPIO 映射：<code>gp_i = {6'b0, ~KEY}</code>（按下为 1），<code>LED = gp_o[1:0]</code>，<code>GPO_HDR = gp_o[7:2]</code>。</li>
+<li>JTAG 引脚接常量，因为使用 <code>BSCANE2</code>。</li>
+</ul>
+
+<h3>3.2 引脚（来自原理图）</h3>
+<table>
+<tr><th>信号</th><th>引脚</th><th>说明</th></tr>
+<tr><td>IO_CLK</td><td>Y18</td><td>50 MHz，Bank 14</td></tr>
+<tr><td>IO_RST_N</td><td>T20</td><td>KEY3，低有效</td></tr>
+<tr><td>KEY[0] / KEY[1]</td><td>E22 / G22</td><td>KEY1 / KEY2</td></tr>
+<tr><td>LED[0] / LED[1]</td><td>R17 / P16</td><td>LED1 / LED2（高电平点亮，已验证）</td></tr>
+<tr><td>UART_TX / UART_RX</td><td>P15 / R16</td><td>FPGA 侧，经 FTDI 的 UART2</td></tr>
+<tr><td>GPO_HDR[5:0]</td><td>B1 A1 C2 B2 E1 D1</td><td>Bank 35 排针</td></tr>
+<tr><td>SPI SCK / TX / RX</td><td>E2 / D2 / H2</td><td>Bank 35 排针</td></tr>
+</table>
+<p>电平均为 LVCMOS33；<code>CFGBVS VCCO</code>、<code>CONFIG_VOLTAGE 3.3</code>。</p>
+
+<h3>3.3 QSPI Flash 约束（来自 hellofpga 的 flash_boot 文章）</h3>
+<pre><code>set_property BITSTREAM.CONFIG.SPI_BUSWIDTH 4 [current_design]
+set_property CONFIG_MODE SPIx4 [current_design]
+set_property BITSTREAM.CONFIG.CONFIGRATE 50 [current_design]</code></pre>
+
+<h3>3.4 在 Vivado 2018.3 上遇到并解决的问题</h3>
+<table>
+<tr><th>现象</th><th>原因</th><th>处理</th></tr>
+<tr><td><code>module 'dmi_jtag_tap' not found</code></td><td>调试模块 core 文件只为已有开发板加入 BSCANE TAP</td><td>在 <code>pulp_riscv_dbg.core</code> 增加 <code>target_synth_smartartix ? (files_xilinx_bscane_tap)</code></td></tr>
+<tr><td><code>BUFGCE ... no parameter 'SIM_DEVICE'</code></td><td>2018.3 的 BUFGCE 没有该参数（仅仿真用）</td><td>删除该参数</td></tr>
+</table>
+
+<h2 id="s4">4. Vivado 工程如何生成（FuseSoC）</h2>
+<p><b>FuseSoC</b> 是硬件包管理/构建工具：读取 <code>.core</code> 文件（源文件、依赖、器件、参数），再通过 edalize 生成 EDA 工具脚本。</p>
+<pre><code>cd ibex-demo-system
+source ../tools/fsvenv/bin/activate
+fusesoc --cores-root=. run --target=synth_smartartix --setup \
+  lowrisc:ibex:demo_system \
+  --SRAMInitFile=../../../../../sw/c/build/demo/smartartix_hello/smartartix_hello.vmem</code></pre>
+<p><code>--setup</code> 只生成脚本，不运行 Vivado。输出：</p>
+<pre><code>build/lowrisc_ibex_demo_system_0/
+├── src/                                    全部依赖源码（约 2 MB，保持相对路径）
+└── synth_smartartix-vivado/
+    ├── lowrisc_ibex_demo_system_0.tcl          创建工程、读源文件、设置 part/generic/XDC
+    ├── lowrisc_ibex_demo_system_0_synth.tcl    launch_runs synth_1
+    ├── lowrisc_ibex_demo_system_0_run.tcl      实现 + 生成比特流
+    ├── lowrisc_ibex_demo_system_0_pgm.tcl      下载比特流
+    └── Makefile</code></pre>
+<p>脚本使用<b>相对路径</b>，整个文件夹复制到 Windows 即可使用，Windows 上不需要安装 Python/FuseSoC。</p>
+
+<h3>在 Linux 上编译 C 程序（可选）</h3>
+<pre><code>export PATH=$PWD/tools/lowrisc-toolchain/bin:$PATH
+cd ibex-demo-system/sw/c
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target smartartix_hello
+riscv32-unknown-elf-objcopy -O binary build/demo/smartartix_hello/smartartix_hello \
+        build/demo/smartartix_hello/smartartix_hello.bin
+python3 ../../util/bin2vmem.py build/demo/smartartix_hello/smartartix_hello.bin \
+        build/demo/smartartix_hello/smartartix_hello.vmem</code></pre>
+
+<h3>已安装的工具（都在 smart-artix/tools/）</h3>
+<ul>
+<li><code>tools/lowrisc-toolchain/</code>：RISC-V GCC 10.2（<code>riscv32-unknown-elf-gcc</code>）</li>
+<li><code>tools/fsvenv/</code>：Python venv，含 FuseSoC。安装命令：<code>PIP_CONFIG_FILE=/dev/null pip install --index-url https://pypi.org/simple -r python-requirements.txt</code>（绕开公司 Artifactory 的 401）</li>
+</ul>
+
+<h2 id="s5">5. 在 Windows 上构建</h2>
+<p>把 <code>windows_pkg/</code> 复制到 Windows，路径不要有空格，例如 <code>C:\Users\huw6szh\Documents\GitHub\FPGA\windows_pkg</code>。</p>
+<pre><code>rmdir /s /q C:\Users\huw6szh\Documents\GitHub\FPGA\windows_pkg\ibex-demo-system\build
+xcopy /e /i /y Y:\ai-sessions\smart-artix\windows_pkg C:\Users\huw6szh\Documents\GitHub\FPGA\windows_pkg
+cd /d C:\Users\huw6szh\Documents\GitHub\FPGA\windows_pkg
+build_ibex.bat</code></pre>
+<p><code>build_ibex.bat</code> 做的事：</p>
+<ol>
+<li><code>set PATH=C:\Xilinx\Vivado\2018.3\bin;%PATH%</code>（按实际安装路径修改）</li>
+<li><code>vivado -mode batch -source lowrisc_ibex_demo_system_0.tcl</code> → 创建工程（<code>.xpr</code>）</li>
+<li><code>..._synth.tcl</code> → 综合</li>
+<li><code>..._run.tcl</code> → 实现并 <code>write_bitstream</code></li>
+</ol>
+<p><b>如何判断成功：</b></p>
+<ul>
+<li>控制台末尾出现 <code>Bitstream: ...lowrisc_ibex_demo_system_0.bit</code>。</li>
+<li>文件存在：<code>...\synth_smartartix-vivado\lowrisc_ibex_demo_system_0.bit</code>（或 <code>...runs\impl_1\top_smartartix.bit</code>）。</li>
+<li><code>impl_1\runme.log</code> 中有 <code>write_bitstream completed successfully</code>。</li>
+<li>时序：Report Timing Summary 中 WNS ≥ 0。</li>
+</ul>
+<p><b>工程文件</b>（可在 Vivado GUI 打开）：<code>...\synth_smartartix-vivado\lowrisc_ibex_demo_system_0.xpr</code></p>
+
+<h2 id="s6">6. 烧录</h2>
+<h3>6.1 JTAG 下载到 SRAM（断电丢失，调试用）</h3>
+<p>Hardware Manager → Open Target → Auto Connect → 右键 <code>xc7a50t_0</code> → Program Device → 选 <code>.bit</code>。命令行：</p>
+<pre><code>cd /d ...\synth_smartartix-vivado
+vivado -quiet -nolog -notrace -mode batch -source lowrisc_ibex_demo_system_0_pgm.tcl -tclargs xc7a50tfgg484-2 lowrisc_ibex_demo_system_0.bit</code></pre>
+
+<h3>6.2 烧录到 QSPI Flash（上电自启动）</h3>
+<ol>
+<li>在 Vivado Tcl Console 生成 <code>.mcs</code>（路径用正斜杠）：
+<pre><code>cd C:/Users/huw6szh/Documents/GitHub/FPGA/windows_pkg/ibex-demo-system/build/lowrisc_ibex_demo_system_0/synth_smartartix-vivado
+write_cfgmem -format mcs -interface SPIx4 -size 16 -loadbit "up 0x0 lowrisc_ibex_demo_system_0.bit" -force -file ibex_smartartix.mcs</code></pre></li>
+<li>Hardware Manager → 右键 <code>xc7a50t_0</code> → <b>Add Configuration Memory Device</b> → 选 <code>w25q128fv-spi-x1_x2_x4</code>（Winbond，128 Mb）。</li>
+<li>Program Configuration Memory Device：Configuration file 选 <code>ibex_smartartix.mcs</code>，勾选 Erase、Program、Verify。</li>
+<li>USB 断电再上电，应自动启动。</li>
+</ol>
+
+<h3>6.3 验证（已通过）</h3>
+<ul>
+<li>LED1/LED2 每 0.5 s 交替闪烁。</li>
+<li>UART（FTDI 的 COM 口，115200 8N1）输出 <code>Ibex on Smart Artix</code> 和 <code>tick 0000011B keys 00000000</code>。</li>
+<li>按住 KEY1：两个 LED 同时亮，<code>keys</code> 变为 <code>00000001</code>；KEY2 为 <code>00000002</code>。</li>
+</ul>
+
+<h2 id="s7">7. 在 Windows 上修改 C 程序</h2>
+<div class="note">本节的 <code>build_fw.bat</code> 是新写的，Windows 端<b>尚未实测</b>。我已用 Linux 上的 lowRISC 工具链检查同样的编译参数，但 Windows 上的 xPack 工具链版本不同，第一次运行如有报错请把第一条错误发给我。</div>
+
+<h3>7.1 一次性准备</h3>
+<ol>
+<li><b>RISC-V GCC</b>：下载 xPack 的 <code>riscv-none-elf-gcc</code> Windows 压缩包（https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases），解压到不含空格的目录，例如 <code>C:\tools\xpack-riscv-gcc</code>。
+  <pre><code>set PATH=C:\tools\xpack-riscv-gcc\bin;%PATH%
+riscv-none-elf-gcc --version</code></pre></li>
+<li><b>Python 3</b>：用于 <code>bin2vmem.py</code>（<code>py --version</code> 能运行即可）。</li>
+<li>不需要安装 CMake 或 <code>srec_cat</code>。</li>
+</ol>
+<p>说明：<code>build_fw.bat</code> 默认 <code>ARCH=rv32imc_zicsr</code>（GCC 12 及以上需要）。若使用旧的 GCC 10（如 lowRISC 工具链），把脚本里的 <code>ARCH</code> 改为 <code>rv32imc</code>，并把 <code>PREFIX</code> 改为 <code>riscv32-unknown-elf-</code>。</p>
+
+<h3>7.2 固件目录（windows_pkg\fw）</h3>
+<pre><code>windows_pkg\
+├── build_fw.bat          编译固件 → 生成 .vmem
+├── build_ibex.bat        综合+实现 → 生成 .bit
+└── fw\
+    ├── app\main.c        ← 你要修改的程序
+    ├── common\           UART/GPIO/Timer 等驱动和 crt0.S
+    ├── link.ld           链接脚本（RAM 0x00100000）
+    └── util\bin2vmem.py  bin → vmem</code></pre>
+
+<h3>7.3 每次修改的流程</h3>
+<pre><code>:: 1. 编辑 C 代码（用任意编辑器）
+notepad C:\Users\huw6szh\Documents\GitHub\FPGA\windows_pkg\fw\app\main.c
+
+:: 2. 设置工具链 PATH（每个新 cmd 窗口一次）
+set PATH=C:\tools\xpack-riscv-gcc\bin;%PATH%
+
+:: 3. 编译固件，生成 .vmem
+cd /d C:\Users\huw6szh\Documents\GitHub\FPGA\windows_pkg
+build_fw.bat
+
+:: 4. 重新综合/实现，把新程序放进比特流（约 10–20 分钟）
+build_ibex.bat
+
+:: 5. 下载：JTAG 临时下载，或重新生成 .mcs 并烧 Flash（见第 6 节）</code></pre>
+<p><code>build_fw.bat</code> 把输出写到 <code>ibex-demo-system\sw\c\build\demo\smartartix_hello\smartartix_hello.vmem</code>，正是 Vivado 工程里 <code>SRAMInitFile</code> 解析到的位置，所以<b>不需要重新运行 FuseSoC</b>。<code>build_ibex.bat</code> 会用 <code>-force</code> 重新创建工程并重新读取 <code>.vmem</code>。</p>
+
+<h3>7.4 检查编译结果</h3>
+<ul>
+<li><code>build_fw.bat</code> 会打印 <code>size</code> 输出：text 应小于 124 KiB，否则超出 RAM。</li>
+<li>末尾出现 <code>OK: ...smartartix_hello.vmem</code> 即成功。</li>
+<li>新程序有效的证据：UART 或 LED 行为发生了你预期的变化。如果行为没变，通常是 <code>build_ibex.bat</code> 没有重新跑完，或下载了旧的 <code>.bit</code>。</li>
+</ul>
+
+<h3>7.5 一个小练习</h3>
+<p>把 <code>main.c</code> 中的 <code>timer_enable(25000000)</code> 改成 <code>timer_enable(5000000)</code>（0.1 s 一次），按上面流程重新构建并下载，LED 应该变快 5 倍，UART 的 tick 也变快。</p>
+
+<h3>7.6 想加快迭代时</h3>
+<ul>
+<li>如果只想验证逻辑，可以先用 JTAG 下载（6.1），确认没问题再烧 Flash。</li>
+<li>每次改 C 都要完整综合的等待较长，后续可以搭建 <code>updatemem</code>（不用重新综合，几秒完成）或 OpenOCD+GDB 调试（见学习阶段 4、7）。这两条路径目前没有实测，需要的话可以让我继续搭建。</li>
+</ul>
+
+<h2 id="s8">8. 循序渐进学习指南</h2>
+<h3>阶段 0：跑通现有流程（已完成）</h3>
+<ul><li>Vivado 能下载比特流；LED 测试通过</li><li>构建并烧录 Ibex，看到 LED 与 UART 输出</li><li>巩固：JTAG 下载和烧 Flash 各做一次</li></ul>
+
+<h3>阶段 1：读懂顶层与约束（1–2 天）</h3>
+<ol>
+<li>读 <code>rtl/fpga/top_smartartix.sv</code>：PLL、复位、GPIO 映射。</li>
+<li>读 <code>data/pins_smartartix.xdc</code>，对照原理图确认每个引脚。</li>
+<li>练习：给 <code>GPO_HDR</code> 排针接 LED 并点亮。</li>
+<li>思考：为什么复位用 <code>locked &amp; IO_RST_N</code>？</li>
+</ol>
+
+<h3>阶段 2：读懂 SoC 结构（2–3 天）</h3>
+<ol>
+<li>读 <code>rtl/system/ibex_demo_system.sv</code>：总线、地址解码、外设挂载。</li>
+<li>读 <code>demo_system_regs.h</code> 与 <code>gpio.c / uart.c / timer.c</code>：看 C 如何通过地址访问外设。</li>
+<li>练习：画出地址映射表；找出 UART 发送字节时写的是哪个寄存器。</li>
+</ol>
+
+<h3>阶段 3：修改 C 程序（每次约 20 分钟，流程见第 7 节）</h3>
+<ol>
+<li>改闪烁周期。</li>
+<li>KEY1 控制 LED1，KEY2 控制 LED2。</li>
+<li>用 <code>GPO_HDR</code> 做流水灯/计数器。</li>
+<li>UART 回显：用 <code>uart_in()</code> / <code>uart_out()</code> 实现命令行（如发 <code>1</code> 开灯）。</li>
+<li>使用中断（参考 <code>hello_world/main.c</code> 的 UART 中断）。</li>
+</ol>
+
+<h3>阶段 4：加速开发循环（updatemem）</h3>
+<p>生成 <code>.mmi</code>（RAM 位置信息），再用 <code>updatemem</code> 直接替换比特流中的程序，免去重新综合。尚未搭建。</p>
+
+<h3>阶段 5：RISC-V 汇编与 CPU 内部</h3>
+<ol>
+<li>看 <code>crt0.S</code> 和反汇编（<code>objdump -d</code>）。</li>
+<li>学 RV32I 指令、CSR（<code>mcycle</code>、<code>mstatus</code>）、中断与异常。</li>
+<li>读 <code>vendor/lowrisc_ibex/rtl/ibex_core.sv</code>、<code>ibex_if_stage.sv</code>、<code>ibex_id_stage.sv</code>。</li>
+<li>官方文档：https://ibex-core.readthedocs.io</li>
+</ol>
+
+<h3>阶段 6：加自己的外设</h3>
+<ol>
+<li>仿照 <code>rtl/system/</code> 里的简单外设（如 PWM）写一个新的内存映射外设，分配新地址。</li>
+<li>在 <code>ibex_demo_system.sv</code> 加入总线与地址解码。</li>
+<li>写对应的 C 驱动，上板验证。</li>
+</ol>
+
+<h3>阶段 7：JTAG 调试（可选）</h3>
+<p>完善并测试 <code>util/smartartix-openocd-cfg.tcl</code>（FTDI layout 是猜的，IDCODE <code>0x0362C093</code>），用 OpenOCD + GDB 加载程序、单步、看寄存器。</p>
+
+<h3>阶段 8：探索其他项目</h3>
+<ul>
+<li>NEORV32（已克隆在 <code>neorv32/</code>）：功能更全，自带 bootloader，可经 UART 下载程序。</li>
+<li>其他：PicoRV32、SERV、LiteX+VexRiscv、Arm DesignStart（Cortex-M0/M1/M3）。</li>
+</ul>
+
+<h2 id="s9">9. 常见问题速查</h2>
+<table>
+<tr><th>问题</th><th>解决</th></tr>
+<tr><td><code>'vivado' is not recognized</code></td><td>先设置 PATH（<code>build_ibex.bat</code> 已加入）</td></tr>
+<tr><td><code>riscv-none-elf-gcc not found</code></td><td>先在当前 cmd 窗口设置工具链 PATH（7.1 节）</td></tr>
+<tr><td>编译报 <code>unrecognized opcode csr...</code> 或 <code>-march</code> 无效</td><td>GCC 12+ 用 <code>rv32imc_zicsr</code>，GCC 10 用 <code>rv32imc</code>（改 <code>build_fw.bat</code> 的 ARCH）</td></tr>
+<tr><td>pip 安装 401</td><td><code>PIP_CONFIG_FILE=/dev/null pip install --index-url https://pypi.org/simple ...</code></td></tr>
+<tr><td>综合报 SystemVerilog/原语错误</td><td>贴第一条 <code>ERROR:</code>；必要时升级 Vivado 到 2019.2+</td></tr>
+<tr><td>看不到 COM 口</td><td>设备管理器中为 “USB Serial Converter B” 勾选 Load VCP，重新插拔</td></tr>
+<tr><td>改了 C 程序但行为没变</td><td>确认 <code>build_fw.bat</code> 成功、<code>build_ibex.bat</code> 重新跑完，并下载的是新的 <code>.bit</code>/<code>.mcs</code></td></tr>
+<tr><td>Flash 烧录后不启动</td><td>检查 XDC 的三条 QSPI 约束、Flash 型号、<code>.mcs</code> 的 <code>-size 16</code></td></tr>
+</table>
+
+<h2 id="s10">10. 目录速查（/media/nvme1/ai-sessions/smart-artix/）</h2>
+<pre><code>ibex-demo-system/            移植后的工程（含 build/ 输出）
+windows_pkg/                 拷到 Windows 的完整包
+  ├── build_ibex.bat         Vivado 构建
+  ├── build_fw.bat           C 固件构建（新）
+  └── fw/                    固件源码（新）
+tools/                       RISC-V 工具链、FuseSoC venv
+neorv32/                     备选 CPU
+1_setup_debian_ibex.sh       Debian 虚拟机环境脚本（尚未包含板级文件）
+IBEX_SMART_ARTIX_GUIDE.html  本文档</code></pre>
+
+</body>
+</html>

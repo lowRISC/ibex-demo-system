@@ -5,3 +5,4 @@ target/
 *.fst
 *.log
 *.csv
+windows_pkg/
